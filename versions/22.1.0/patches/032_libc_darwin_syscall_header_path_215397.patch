@@ -1,0 +1,16 @@
+# Local adaptation (only the syscall header path; this release has no
+# `shared_math_headers_for_apfloat` target for the commit's second hunk) of:
+# Upstream-Commit: https://github.com/llvm/llvm-project/commit/0a168c4511c7a67a442f9d7356037c114e5772be
+diff --git a/libc/BUILD.bazel b/libc/BUILD.bazel
+index 92506a48a..0c5433ad4 100644
+--- a/libc/BUILD.bazel
++++ b/libc/BUILD.bazel
+@@ -1524,7 +1524,7 @@ libc_support_library(
+     textual_hdrs = select({
+         "@platforms//os:macos": [
+             "src/__support/OSUtil/darwin/syscall.h",
+-            "src/__support/OSUtil/darwin/arm/syscall.h",
++            "src/__support/OSUtil/darwin/aarch64/syscall.h",
+         ],
+         "@platforms//os:linux": [
+             "src/__support/OSUtil/linux/syscall.h",

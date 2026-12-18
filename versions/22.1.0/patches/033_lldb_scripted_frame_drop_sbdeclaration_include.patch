@@ -1,0 +1,16 @@
+# Local adaptation (only the unused `lldb/API/SBDeclaration.h` include, which
+# `PluginScriptedProcess` has no dependency for under layering_check; the rest
+# of the commit's include shuffle is written against later sources) of:
+# Upstream-Commit: https://github.com/llvm/llvm-project/commit/3bf2c8347e04ba48dad1a7d73c5dd3b5e6dc8b7c
+diff --git a/lldb/source/Plugins/Process/scripted/ScriptedFrame.cpp b/lldb/source/Plugins/Process/scripted/ScriptedFrame.cpp
+index 7462c467e..30c10d56e 100644
+--- a/lldb/source/Plugins/Process/scripted/ScriptedFrame.cpp
++++ b/lldb/source/Plugins/Process/scripted/ScriptedFrame.cpp
+@@ -9,7 +9,6 @@
+ #include "ScriptedFrame.h"
+ #include "Plugins/Process/Utility/RegisterContextMemory.h"
+ 
+-#include "lldb/API/SBDeclaration.h"
+ #include "lldb/Core/Address.h"
+ #include "lldb/Core/Debugger.h"
+ #include "lldb/Core/Module.h"

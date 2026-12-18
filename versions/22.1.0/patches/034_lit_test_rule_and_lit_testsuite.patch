@@ -1,0 +1,1334 @@
+# Proposed upstream as a PR from the bazel-lit-test-rule branch,
+# "[bazel] Make lit_test a rule and add lit_testsuite".
+#
+# Adapted to this release: mlir/test/Bytecode and mlir/test/Interfaces have no
+# BUILD file here and are left out, and the Dialect and mlir-tblgen suites keep
+# this release's tool and .td lists.
+#
+# This replaces the per-file py_test of every lit test, which on Windows is a
+# self-extracting zip of its runfiles (its own copy of mlir-opt and of CPython
+# per test) and filled the disk of the bazelci Windows runners.
+diff --git a/llvm/lit_test.bzl b/llvm/lit_test.bzl
+index 359629c66..f97fe2941 100644
+--- a/llvm/lit_test.bzl
++++ b/llvm/lit_test.bzl
+@@ -4,20 +4,6 @@
+ """Rules for running lit tests."""
+ 
+ load("@bazel_skylib//lib:paths.bzl", "paths")
+-load("@rules_python//python:defs.bzl", _py_test = "py_test")
+-
+-# rules_python 1.9.0 made `--enable_runfiles=true` the default for every
+-# py_binary/py_test on Windows, applied through a per-target transition. For
+-# lit that is pure cost: the test still executes out of the self-extracting
+-# zip, so the copied runfiles tree Bazel materializes beside it -- ~3400 files
+-# and ~180 MB per test, most of it the CPython toolchain -- is never read, and
+-# multiplied across the suite it exhausts the disk. The transition also gives
+-# every lit test an `-ST-<hash>` output directory, and the 16 characters that
+-# costs push the deepest MLIR tests past the 258-character cwd limit that
+-# CreateProcessW enforces. `INHERIT` leaves the setting at whatever the
+-# command line says, so the transition is a no-op and the tests run under the
+-# platform default; on Linux and macOS nothing changes.
+-_ENABLE_RUNFILES = Label("@rules_python//command_line_option:enable_runfiles")
+ 
+ # Python helper that resolves a path against the .cfg file's own location.
+ # Injected into rendered lit.site.cfg files so that dirname substitutions
+@@ -134,6 +120,7 @@ _lit_expand_template = rule(
+ )
+ 
+ def lit_expand_template(
++        *,
+         name,
+         template,
+         out,
+@@ -187,43 +174,238 @@ def lit_expand_template(
+         **kwargs
+     )
+ 
+-def lit_test(
++def _rlocationpath(ctx, file):
++    """Returns the path `$(rlocationpath)` expands to for `file`."""
++    if file.short_path.startswith("../"):
++        return file.short_path[len("../"):]
++    return ctx.workspace_name + "/" + file.short_path
++
++def _short_path(file):
++    return file.short_path
++
++def _opt_transition_impl(_settings, _attr):
++    return {"//command_line_option:compilation_mode": "opt"}
++
++# The launcher and lit are the same programs for every lit test, so they are
++# built optimized whatever mode the tests and their tools are built in.
++_opt_transition = transition(
++    implementation = _opt_transition_impl,
++    inputs = [],
++    outputs = ["//command_line_option:compilation_mode"],
++)
++
++def _lit_test_common_impl(ctx, suite):
++    is_windows = ctx.target_platform_has_constraint(
++        ctx.attr._windows[platform_common.ConstraintValueInfo],
++    )
++
++    # Every test needs an executable of its own. The launcher is small, so a
++    # test gets a link to it (a copy where links cannot be made), and the
++    # launcher starts the one shared lit binary.
++    executable = ctx.actions.declare_file(
++        ctx.label.name + (".exe" if is_windows else ""),
++    )
++    ctx.actions.symlink(
++        output = executable,
++        target_file = ctx.executable._launcher,
++        is_executable = True,
++    )
++
++    # Bazel has no parameter file for the arguments of a test or run target
++    # (https://github.com/bazelbuild/bazel/issues/27528 is the nearest
++    # report), and a suite can hold more files than fit on a command line.
++    # `Args` leaves the list of files to be expanded when the file is
++    # written.
++    params_args = ctx.actions.args()
++    params_args.set_param_file_format("multiline")
++    params_args.add(_rlocationpath(ctx, ctx.executable._runner), format = "runner\t%s")
++    params_args.add(ctx.workspace_name, format = "workspace\t%s")
++    params_args.add(ctx.label.workspace_name or ctx.workspace_name, format = "repository\t%s")
++    params_args.add(ctx.label.package, format = "package\t%s")
++    params_args.add("1" if suite else "0", format = "suite\t%s")
++
++    # A suite's shards each run their tests one at a time, and Bazel runs
++    # the shards in parallel.
++    params_args.add_all(["-v", "-j1"] if suite else ["-v"], format_each = "arg\t%s")
++    params_args.add_all(
++        ctx.files.srcs,
++        map_each = _short_path,
++        format_each = "path\t%s",
++        uniquify = True,
++    )
++
++    params = ctx.actions.declare_file(ctx.label.name + ".lit_test")
++    ctx.actions.write(
++        output = params,
++        content = params_args,
++    )
++
++    runfiles = ctx.runfiles(files = ctx.files.srcs + ctx.files.data + [params])
++    runfiles = runfiles.merge_all([
++        target[DefaultInfo].default_runfiles
++        # An attribute with a transition is a list, here of one target.
++        for target in ctx.attr.srcs + ctx.attr.data +
++                      ctx.attr._launcher + ctx.attr._runner
++    ])
++
++    return [
++        DefaultInfo(
++            executable = executable,
++            runfiles = runfiles,
++        ),
++        # The launcher finds the parameter file through its runfiles.
++        RunEnvironmentInfo(
++            environment = {
++                "LIT_TEST_PARAMS": _rlocationpath(ctx, params),
++            },
++        ),
++    ]
++
++def _lit_test_impl(ctx):
++    return _lit_test_common_impl(ctx, suite = False)
++
++def _lit_testsuite_impl(ctx):
++    return _lit_test_common_impl(ctx, suite = True)
++
++_LIT_TEST_ATTRS = {
++    "_launcher": attr.label(
++        default = Label("//llvm/utils/lit:lit_test_launcher"),
++        executable = True,
++        cfg = _opt_transition,
++    ),
++    "_runner": attr.label(
++        default = Label("//llvm/utils/lit:lit_bin"),
++        executable = True,
++        cfg = _opt_transition,
++    ),
++    "_windows": attr.label(
++        default = Label("@platforms//os:windows"),
++    ),
++}
++
++lit_test = rule(
++    implementation = _lit_test_impl,
++    doc = """\
++Runs test files with LLVM's lit tool.
++
++lit is run with `-v` on each of `srcs`. `args` are passed to lit after that.
++
++See https://llvm.org/docs/CommandGuide/lit.html for details on lit.
++""",
++    attrs = _LIT_TEST_ATTRS | {
++        "data": attr.label_list(
++            doc = "Files the test needs at runtime, such as the tools it " +
++                  "runs and the suite's lit configuration. `srcs` are " +
++                  "added automatically.",
++            allow_files = True,
++        ),
++        "srcs": attr.label_list(
++            doc = "The files on which to run lit.",
++            allow_files = True,
++            mandatory = True,
++        ),
++    },
++    test = True,
++)
++
++_lit_testsuite_test = rule(
++    implementation = _lit_testsuite_impl,
++    doc = """\
++Runs the lit tests of a package as one test target.
++
++This is the counterpart of CMake's `add_lit_testsuite()`. lit is pointed at
++the top-level files and directories of `srcs` and discovers the tests itself,
++so among the files in the runfiles, which are tests, which are inputs and
++which are unsupported is decided by the suite's `lit.cfg.py` and
++`lit.local.cfg` files, the same as in a CMake build. `srcs` only needs to name
++the test file extensions: a test added, renamed or removed upstream needs no
++change to the target, and a file that is not in `srcs` or `data` is not in the
++runfiles, so lit does not see it.
++
++lit is run with `-v -j1`, and `args` are passed to lit after that. With
++`shard_count` set, lit splits the discovered tests over the shards. Every
++shard runs its share one at a time and Bazel runs the shards in parallel, so
++`--local_test_jobs` bounds how many lit tests run at once. lit writes its
++JUnit XML report to `XML_OUTPUT_FILE`, so each lit test is reported as a test
++case of the target.
++
++See https://llvm.org/docs/CommandGuide/lit.html for details on lit.
++""",
++    attrs = _LIT_TEST_ATTRS | {
++        "data": attr.label_list(
++            doc = "Files the tests need at runtime: the tools they run, " +
++                  "the suite's lit configuration including any " +
++                  "`lit.local.cfg`, and inputs with other file " +
++                  "extensions. `srcs` are added automatically.",
++            allow_files = True,
++        ),
++        "srcs": attr.label_list(
++            doc = "The files lit may run as tests, typically a glob of " +
++                  "the suite's test file extensions such as " +
++                  "`glob([\"**/*.mlir\"])`.",
++            allow_files = True,
++            mandatory = True,
++        ),
++    },
++    test = True,
++)
++
++def lit_testsuite(
++        *,
+         name,
+         srcs,
+         args = None,
+         data = None,
+-        deps = None,
+-        py_test = _py_test,
++        tags = None,
++        target_compatible_with = None,
++        visibility = None,
+         **kwargs):
+-    """Runs a single test file with LLVM's lit tool.
++    """Runs the lit tests of a package as one test target.
++
++    The suite is the `_lit_testsuite_test` rule, which documents how it runs
++    lit. Bazel requires the name of a test rule to end in `_test`, which is
++    why a macro gives the suite its name.
++
++    Each of 'srcs' also gets a `lit_test` of its own, named `<src>.test`, to
++    run or debug one file without the rest of the suite. Those targets are
++    tagged `manual`, so a wildcard such as `//...` runs every test once,
++    through the suite. They have one target per file in 'srcs' whether or not
++    the suite's lit configuration treats that file as a test.
+ 
+     Args:
+-      name: string. the name of the generated test target.
+-      srcs: label list. The files on which to run lit.
++      name: string. the name of the suite's test target.
++      srcs: label list. The files lit may run as tests, typically a glob of
++        the suite's test file extensions such as `glob(["**/*.mlir"])`.
+       args: string list. Additional arguments to pass to lit.
+-        Note that `-v` and the 'srcs' paths are added automatically.
+-      data: label list. Additional data dependencies of the test.
+-        Note that 'srcs' targets are added automatically.
+-      deps: label list. List of targets the test depends on.
+-      py_test: function. The py_test rule to use for the underlying test.
+-      **kwargs: additional keyword arguments.
+-
+-    See https://llvm.org/docs/CommandGuide/lit.html for details on lit.
++      data: label list. Files the tests need at runtime: the tools they run,
++        the suite's lit configuration including any `lit.local.cfg`, and
++        inputs with other file extensions.
++      tags: string list. Tags of the suite and of the per-file tests.
++      target_compatible_with: label list. Constraints of the suite and of the
++        per-file tests.
++      visibility: label list. Visibility of the suite and of the per-file
++        tests.
++      **kwargs: additional attributes of the suite, such as `shard_count`.
+     """
+-
+-    args = args or []
+-    data = data or []
+-    deps = deps or []
+-
+-    main = Label("//llvm/utils/lit:lit.py")
+-    py_test(
++    _lit_testsuite_test(
+         name = name,
+-        srcs = [main],
+-        main = main,
+-        args = args + ["-v"] + ["$(rootpath %s)" % src for src in srcs],
+-        data = data + srcs,
+-        legacy_create_init = False,
+-        config_settings = {_ENABLE_RUNFILES: "INHERIT"},
+-        deps = deps + [Label("//llvm/utils/lit")],
++        srcs = srcs,
++        args = args,
++        data = data,
++        tags = tags,
++        target_compatible_with = target_compatible_with,
++        visibility = visibility,
+         **kwargs
+     )
++
++    for src in srcs:
++        lit_test(
++            name = "%s.test" % src,
++            srcs = [src],
++            args = args,
++            # A test may read another of the suite's files as an input.
++            data = (data or []) + srcs,
++            tags = (tags or []) + ["manual"],
++            target_compatible_with = target_compatible_with,
++            visibility = visibility,
++        )
+diff --git a/llvm/utils/lit/BUILD.bazel b/llvm/utils/lit/BUILD.bazel
+index 90b9777b3..3d6b63288 100644
+--- a/llvm/utils/lit/BUILD.bazel
++++ b/llvm/utils/lit/BUILD.bazel
+@@ -2,6 +2,7 @@
+ # See https://llvm.org/LICENSE.txt for license information.
+ # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ 
++load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+ load("@rules_python//python:py_binary.bzl", "py_binary")
+ load("@rules_python//python:py_library.bzl", "py_library")
+ 
+@@ -22,6 +23,29 @@ py_library(
+ py_binary(
+     name = "lit_bin",
+     srcs = ["lit.py"],
++    # rules_python 1.9.0 made `--enable_runfiles=true` the default for every
++    # py_binary on Windows, applied through a per-target transition, which
++    # copies a runfiles tree beside the binary that it never reads and moves
++    # it to an `-ST-<hash>` output directory. `INHERIT` leaves the setting at
++    # whatever the command line says, so the transition is a no-op.
++    config_settings = {
++        "@rules_python//command_line_option:enable_runfiles": "INHERIT",
++    },
++    # Without this the binary adds an `__init__.py` to every directory of its
++    # runfiles, and a lit test's runfiles include this binary's: lit would
++    # find those files in the directories it discovers tests in.
++    legacy_create_init = False,
+     main = "lit.py",
+     deps = [":lit"],
+ )
++
++# The executable of `lit_test` and `lit_testsuite` targets.
++cc_binary(
++    name = "lit_test_launcher",
++    srcs = ["lit_test_launcher.cpp"],
++    stamp = 0,
++    deps = [
++        "//llvm:Support",
++        "@rules_cc//cc/runfiles",
++    ],
++)
+diff --git a/llvm/utils/lit/lit_test_launcher.cpp b/llvm/utils/lit/lit_test_launcher.cpp
+new file mode 100644
+index 000000000..28445b34b
+--- /dev/null
++++ b/llvm/utils/lit/lit_test_launcher.cpp
+@@ -0,0 +1,368 @@
++//===----------------------------------------------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++///
++/// \file
++/// The executable of a Bazel `lit_test` or `lit_testsuite` target. It runs lit
++/// (`//llvm/utils/lit:lit_bin`) on the test described by a parameter file,
++/// whose rlocation path the rule puts in the LIT_TEST_PARAMS environment
++/// variable.
++///
++/// The parameter file holds one field per line, `tag<TAB>value`:
++///
++///   runner      <rlocationpath>  the lit program to start
++///   workspace   <name>           the name of the main repository's runfiles
++///   repository  <name>           the name of the test's repository's runfiles
++///   package     <path>           the package of the test in its repository
++///   suite       <0|1>            whether lit discovers the tests
++///   arg         <argument>       an argument to lit, once per argument
++///   path        <short path>     a file of the test, once per file
++///
++/// lit finds a test's configuration by walking up from the test, and the
++/// configuration finds tools and inputs relative to itself, so lit only works
++/// out of a runfiles tree. Where there is only a runfiles manifest (the
++/// default on Windows), the same layout is made under TEST_TMPDIR from the
++/// manifest.
++///
++/// Bazel's test protocol is mapped onto lit's flags: the shard a test is asked
++/// to run becomes `--num-shards` and `--run-shard`, and XML_OUTPUT_FILE becomes
++/// `--xunit-xml-output`, so each lit test is reported as its own test case.
++/// Arguments given to this program are passed on to lit.
++///
++//===----------------------------------------------------------------------===//
++
++#include "rules_cc/cc/runfiles/runfiles.h"
++#include "llvm/ADT/ArrayRef.h"
++#include "llvm/ADT/STLExtras.h"
++#include "llvm/ADT/SmallString.h"
++#include "llvm/ADT/StringRef.h"
++#include "llvm/ADT/Twine.h"
++#include "llvm/Support/ErrorOr.h"
++#include "llvm/Support/FileSystem.h"
++#include "llvm/Support/InitLLVM.h"
++#include "llvm/Support/LineIterator.h"
++#include "llvm/Support/MemoryBuffer.h"
++#include "llvm/Support/Path.h"
++#include "llvm/Support/Process.h"
++#include "llvm/Support/Program.h"
++#include "llvm/Support/WithColor.h"
++#include "llvm/Support/raw_ostream.h"
++#include <cstdlib>
++#include <memory>
++#include <optional>
++#include <string>
++#include <system_error>
++#include <vector>
++
++using namespace llvm;
++using rules_cc::cc::runfiles::Runfiles;
++
++static raw_ostream &error() { return WithColor::error(errs(), "lit_test"); }
++
++static std::string getEnv(StringRef Name) {
++  return sys::Process::GetEnv(Name).value_or("");
++}
++
++static void setEnv(const std::string &Name, const std::string &Value) {
++#ifdef _WIN32
++  _putenv_s(Name.c_str(), Value.c_str());
++#else
++  setenv(Name.c_str(), Value.c_str(), 1);
++#endif
++}
++
++static std::unique_ptr<MemoryBuffer> readFile(StringRef Path) {
++  ErrorOr<std::unique_ptr<MemoryBuffer>> BufferOrErr =
++      MemoryBuffer::getFile(Path, /*IsText=*/true);
++  if (!BufferOrErr) {
++    error() << "cannot read " << Path << ": "
++            << BufferOrErr.getError().message() << '\n';
++    return nullptr;
++  }
++  return std::move(*BufferOrErr);
++}
++
++/// Undoes the escaping of a runfiles manifest entry that has a space, newline
++/// or backslash in it.
++static std::string unescape(StringRef Text) {
++  std::string Result;
++  for (size_t I = 0, E = Text.size(); I != E; ++I) {
++    if (Text[I] != '\\' || I + 1 == E) {
++      Result.push_back(Text[I]);
++      continue;
++    }
++    switch (Text[++I]) {
++    case 's':
++      Result.push_back(' ');
++      break;
++    case 'n':
++      Result.push_back('\n');
++      break;
++    case 'b':
++      Result.push_back('\\');
++      break;
++    default:
++      Result.push_back(Text[I]);
++      break;
++    }
++  }
++  return Result;
++}
++
++/// Places \p Target at \p Dest: a link, or a copy where links cannot be made.
++static std::error_code place(StringRef Target, StringRef Dest) {
++  if (!sys::fs::create_link(Target, Dest))
++    return std::error_code();
++  if (!sys::fs::is_directory(Target))
++    return sys::fs::copy_file(Target, Dest);
++
++  std::error_code EC = sys::fs::create_directories(Dest);
++  for (sys::fs::recursive_directory_iterator I(Target, EC), E; !EC && I != E;
++       I.increment(EC)) {
++    SmallString<256> To(Dest);
++    sys::path::append(To, StringRef(I->path()).substr(Target.size()));
++    if (sys::fs::is_directory(I->path()))
++      EC = sys::fs::create_directories(To);
++    else
++      EC = sys::fs::copy_file(I->path(), To);
++  }
++  return EC;
++}
++
++/// Makes the tree that the runfiles manifest \p Manifest describes under
++/// \p Tree.
++static bool materialize(StringRef Manifest, StringRef Tree) {
++  std::unique_ptr<MemoryBuffer> Buffer = readFile(Manifest);
++  if (!Buffer)
++    return false;
++  for (line_iterator Line(*Buffer); !Line.is_at_eof(); ++Line) {
++    // An entry is `link target`. One that starts with a space is escaped.
++    StringRef Entry = *Line;
++    bool IsEscaped = Entry.consume_front(" ");
++    auto [Link, Target] = Entry.split(' ');
++    SmallString<256> Dest(Tree);
++    sys::path::append(Dest, IsEscaped ? unescape(Link) : Link.str());
++    std::error_code EC =
++        sys::fs::create_directories(sys::path::parent_path(Dest));
++    if (!EC)
++      EC = sys::fs::remove(Dest);
++    if (!EC && Target.empty()) {
++      // An entry with no target is an empty file.
++      raw_fd_ostream Empty(Dest, EC);
++    } else if (!EC) {
++      EC = place(IsEscaped ? unescape(Target) : Target.str(), Dest);
++    }
++    if (EC) {
++      error() << "cannot place " << Link << " in " << Tree << ": "
++              << EC.message() << '\n';
++      return false;
++    }
++  }
++  return true;
++}
++
++/// Returns the runfiles tree of this test: the one Bazel made if \p Probe is
++/// in it, otherwise one made from the runfiles manifest. Returns an empty
++/// string on failure.
++static std::string findRunfilesTree(StringRef Self, StringRef Stem,
++                                    StringRef Probe) {
++  std::vector<std::string> Trees;
++  if (!getEnv("RUNFILES_DIR").empty())
++    Trees.push_back(getEnv("RUNFILES_DIR"));
++  Trees.push_back((Self + ".runfiles").str());
++  Trees.push_back((Stem + ".runfiles").str());
++  if (!getEnv("TEST_SRCDIR").empty())
++    Trees.push_back(getEnv("TEST_SRCDIR"));
++  for (const std::string &Candidate : Trees) {
++    if (!sys::fs::exists(Twine(Candidate) + "/" + Probe))
++      continue;
++    SmallString<256> Tree(Candidate);
++    sys::fs::make_absolute(Tree);
++    return std::string(Tree);
++  }
++
++  std::vector<std::string> Manifests;
++  if (!getEnv("RUNFILES_MANIFEST_FILE").empty())
++    Manifests.push_back(getEnv("RUNFILES_MANIFEST_FILE"));
++  Manifests.push_back((Self + ".runfiles_manifest").str());
++  Manifests.push_back((Self + ".runfiles/MANIFEST").str());
++  Manifests.push_back((Stem + ".runfiles_manifest").str());
++  for (const std::string &Manifest : Manifests) {
++    if (!sys::fs::is_regular_file(Manifest))
++      continue;
++    SmallString<256> Tree(getEnv("TEST_TMPDIR"));
++    if (Tree.empty()) {
++      if (std::error_code EC =
++              sys::fs::createUniqueDirectory("lit_test", Tree)) {
++        error() << "cannot create a directory for the runfiles: "
++                << EC.message() << '\n';
++        return std::string();
++      }
++    }
++    sys::fs::make_absolute(Tree);
++    sys::path::append(Tree, "_lit_test.runfiles");
++    return materialize(Manifest, Tree) ? std::string(Tree) : std::string();
++  }
++  error() << "no runfiles tree and no runfiles manifest for " << Self << '\n';
++  return std::string();
++}
++
++/// Collects in \p Paths the files and directories to run lit on, inside
++/// \p Tree.
++///
++/// A suite's files within its package are reduced to the top-level files and
++/// directories they are in, so that lit applies the excludes of the suite's
++/// `lit.cfg.py` and `lit.local.cfg` files while it walks them. The package
++/// directory itself is no use for that: in the runfiles it also holds files
++/// that are not the suite's. A file from outside the package is handed to lit
++/// as is.
++static bool getTestPaths(StringRef Tree, StringRef Package, bool IsSuite,
++                         ArrayRef<std::string> RlocationPaths,
++                         std::vector<std::string> &Paths) {
++  std::string Prefix = (Package + "/").str();
++  std::vector<StringRef> Entries;
++  for (StringRef Entry : RlocationPaths) {
++    if (IsSuite && Entry.starts_with(Prefix))
++      Entry = Entry.substr(0, Entry.find('/', Prefix.size()));
++    if (!is_contained(Entries, Entry))
++      Entries.push_back(Entry);
++  }
++  for (StringRef Entry : Entries) {
++    SmallString<256> Path(Tree);
++    sys::path::append(Path, Entry);
++    sys::path::remove_dots(Path, /*remove_dot_dot=*/true);
++    sys::path::native(Path);
++    if (!sys::fs::exists(Path)) {
++      error() << "runfile not found: " << Entry << '\n';
++      return false;
++    }
++    Paths.push_back(std::string(Path));
++  }
++  return true;
++}
++
++/// Returns the lit arguments implied by Bazel's test environment.
++static std::vector<std::string> getBazelArgs() {
++  std::vector<std::string> Args;
++
++  // https://bazel.build/reference/test-encyclopedia#test-sharding
++  // Bazel's shard index is zero-based, lit's `--run-shard` is one-based.
++  std::string TotalShards = getEnv("TEST_TOTAL_SHARDS");
++  if (!TotalShards.empty()) {
++    unsigned ShardIndex = 0;
++    StringRef(getEnv("TEST_SHARD_INDEX")).getAsInteger(10, ShardIndex);
++    Args.insert(Args.end(), {"--num-shards", TotalShards, "--run-shard",
++                             std::to_string(ShardIndex + 1)});
++
++    // Creating this file tells Bazel the test runner honors sharding.
++    std::string StatusFile = getEnv("TEST_SHARD_STATUS_FILE");
++    if (!StatusFile.empty()) {
++      std::error_code EC;
++      raw_fd_ostream Status(StatusFile, EC);
++    }
++  }
++
++  // Bazel reads JUnit XML from this path. lit writes the file once the run is
++  // over, whether or not tests failed.
++  std::string XmlOutputFile = getEnv("XML_OUTPUT_FILE");
++  if (!XmlOutputFile.empty())
++    Args.insert(Args.end(), {"--xunit-xml-output", XmlOutputFile});
++
++  return Args;
++}
++
++int main(int argc, char **argv) {
++  InitLLVM X(argc, argv);
++
++  SmallString<256> Self(argv[0]);
++  sys::fs::make_absolute(Self);
++  StringRef Stem = Self;
++  Stem.consume_back(".exe");
++
++  std::string RunfilesError;
++  std::unique_ptr<Runfiles> RF(
++      Runfiles::Create(argv[0], BAZEL_CURRENT_REPOSITORY, &RunfilesError));
++  if (!RF) {
++    error() << "cannot locate runfiles: " << RunfilesError << '\n';
++    return 1;
++  }
++
++  std::string ParamsRlocationPath = getEnv("LIT_TEST_PARAMS");
++  if (ParamsRlocationPath.empty()) {
++    error() << "LIT_TEST_PARAMS is not set; run this test with `bazel test` or "
++               "`bazel run`\n";
++    return 1;
++  }
++  std::string ParamsPath = RF->Rlocation(ParamsRlocationPath);
++  if (ParamsPath.empty()) {
++    error() << "runfile not found: " << ParamsRlocationPath << '\n';
++    return 1;
++  }
++  std::unique_ptr<MemoryBuffer> Params = readFile(ParamsPath);
++  if (!Params)
++    return 1;
++
++  // A `path` is a short path: relative to the main repository's runfiles, and
++  // reaching another repository's with a leading `../`.
++  StringRef RunnerRlocationPath, Workspace, Repository, Package;
++  bool IsSuite = false;
++  std::vector<std::string> LitArgs, RlocationPaths;
++  for (line_iterator Line(*Params); !Line.is_at_eof(); ++Line) {
++    auto [Tag, Value] = Line->split('\t');
++    if (Tag == "runner")
++      RunnerRlocationPath = Value;
++    else if (Tag == "workspace")
++      Workspace = Value;
++    else if (Tag == "repository")
++      Repository = Value;
++    else if (Tag == "package")
++      Package = Value;
++    else if (Tag == "suite")
++      IsSuite = Value == "1";
++    else if (Tag == "arg")
++      LitArgs.push_back(Value.str());
++    else if (Tag == "path" && Value.consume_front("../"))
++      RlocationPaths.push_back(Value.str());
++    else if (Tag == "path")
++      RlocationPaths.push_back((Workspace + "/" + Value).str());
++  }
++
++  // lit is started where the runfiles library finds it, and not out of a
++  // tree made here, so that it is next to the files it was built with.
++  std::string Runner = RF->Rlocation(RunnerRlocationPath.str());
++  if (Runner.empty() || !sys::fs::exists(Runner)) {
++    error() << "runfile not found: " << RunnerRlocationPath << '\n';
++    return 1;
++  }
++
++  std::string Tree = findRunfilesTree(Self, Stem, RunnerRlocationPath);
++  if (Tree.empty())
++    return 1;
++  setEnv("RUNFILES_DIR", Tree);
++
++  std::vector<std::string> Paths;
++  if (!getTestPaths(Tree, (Repository + "/" + Package).str(), IsSuite,
++                    RlocationPaths, Paths))
++    return 1;
++
++  std::vector<std::string> BazelArgs = getBazelArgs();
++  std::vector<StringRef> Args = {Runner};
++  append_range(Args, LitArgs);
++  append_range(Args, ArrayRef<char *>(argv + 1, argc - 1));
++  append_range(Args, BazelArgs);
++  append_range(Args, Paths);
++
++  std::string ErrMsg;
++  int Result = sys::ExecuteAndWait(Runner, Args, /*Env=*/std::nullopt,
++                                   /*Redirects=*/{}, /*SecondsToWait=*/0,
++                                   /*MemoryLimit=*/0, &ErrMsg);
++  if (Result < 0) {
++    error() << "cannot run " << Runner << ": " << ErrMsg << '\n';
++    return 1;
++  }
++  return Result;
++}
+diff --git a/llvm/utils/lit/tests/BUILD.bazel b/llvm/utils/lit/tests/BUILD.bazel
+index 8007c9c17..04e1b2f7b 100644
+--- a/llvm/utils/lit/tests/BUILD.bazel
++++ b/llvm/utils/lit/tests/BUILD.bazel
+@@ -29,6 +29,9 @@ lit_expand_template(
+             "//llvm:count",
+             "//llvm:not",
+             "//llvm:split-file",
++            # `lit.cfg` runs `utils/lit/lit.py` under `llvm_src_root` as the
++            # `%{lit}` program.
++            "//llvm/utils/lit:lit.py",
+         ] + glob(["Inputs/**"]),
+     )
+     for src in glob(
+diff --git a/mlir/test/Analysis/BUILD.bazel b/mlir/test/Analysis/BUILD.bazel
+index 83a17efbb..b414c9324 100644
+--- a/mlir/test/Analysis/BUILD.bazel
++++ b/mlir/test/Analysis/BUILD.bazel
+@@ -1,17 +1,18 @@
+-load("//llvm:lit_test.bzl", "lit_test")
++load("//llvm:lit_test.bzl", "lit_testsuite")
+ 
+ licenses(["notice"])
+ 
+ package(default_visibility = ["//visibility:public"])
+ 
+-[
+-    lit_test(
+-        name = "%s.test" % src,
+-        srcs = [src],
+-        data = [
+-            "//mlir:mlir-opt",
+-            "//mlir/test:lit_data",
+-        ],
+-    )
+-    for src in glob(["**/*.mlir"])
+-]
++lit_testsuite(
++    name = "check-mlir-analysis",
++    srcs = glob(["**/*.mlir"]),
++    data = [
++        "//mlir:mlir-opt",
++        "//mlir/test:lit_data",
++    ] + glob(
++        ["**/lit.local.cfg"],
++        allow_empty = True,
++    ),
++    shard_count = 2,
++)
+diff --git a/mlir/test/Conversion/BUILD.bazel b/mlir/test/Conversion/BUILD.bazel
+index d8fcb5360..237dfa8be 100644
+--- a/mlir/test/Conversion/BUILD.bazel
++++ b/mlir/test/Conversion/BUILD.bazel
+@@ -1,24 +1,25 @@
+-load("//llvm:lit_test.bzl", "lit_test")
++load("//llvm:lit_test.bzl", "lit_testsuite")
+ load("//llvm:targets.bzl", "llvm_targets")
+ 
+ licenses(["notice"])
+ 
+ package(default_visibility = ["//visibility:public"])
+ 
+-[
+-    lit_test(
+-        name = "%s.test" % src,
+-        srcs = [src],
+-        data = [
+-            "//mlir:mlir-opt",
+-            "//mlir/test:lit_data",
+-        ],
+-    )
+-    for src in glob(
++lit_testsuite(
++    name = "check-mlir-conversion",
++    srcs = glob(
+         include = ["**/*.mlir"],
+         exclude = ["GPUToROCm/lower-rocdl-kernel-to-hsaco.mlir"] + (
+             # MathToXeVM needs SPIRV; see MathToXeVM/lit.local.cfg
+             ["MathToXeVM/**"] if "SPIRV" not in llvm_targets else []
+         ),
+-    )
+-]
++    ),
++    data = [
++        "//mlir:mlir-opt",
++        "//mlir/test:lit_data",
++    ] + glob(
++        ["**/lit.local.cfg"],
++        allow_empty = True,
++    ),
++    shard_count = 19,
++)
+diff --git a/mlir/test/Dialect/BUILD.bazel b/mlir/test/Dialect/BUILD.bazel
+index 6a0af96e9..7345c2c9d 100644
+--- a/mlir/test/Dialect/BUILD.bazel
++++ b/mlir/test/Dialect/BUILD.bazel
+@@ -1,43 +1,31 @@
+-load("//llvm:lit_test.bzl", "lit_test")
++load("//llvm:lit_test.bzl", "lit_testsuite")
+ 
+ licenses(["notice"])
+ 
+ package(default_visibility = ["//visibility:public"])
+ 
+-[
+-    lit_test(
+-        name = "%s.test" % src,
+-        srcs = [src],
+-        data = [
+-            "Vector/td/unroll-elements.mlir",
+-            "Vector/td/xfer-drop-unit-dims.mlir",
+-            "Vector/vector-sink-transform.mlir",
+-            "//llvm:llvm-symbolizer",
+-            "//mlir:mlir-opt",
+-            "//mlir:mlir-pdll",
+-            "//mlir:mlir-reduce",
+-            "//mlir:mlir-translate",
+-            "//mlir/test:lit_data",
+-        ] + glob([
+-            "IRDL/*.irdl.mlir",
+-            "Linalg/td/*.mlir",
+-            "Linalg/transpose-matmul-*.mlir",
+-            "LLVM/*-symbol-def.mlir",
+-            "Transform/include/**/*.mlir",
+-        ]),
+-    )
+-    for src in glob(
++lit_testsuite(
++    name = "check-mlir-dialect",
++    srcs = glob(
+         include = ["**/*.mlir"],
+-        exclude = [
+-            "IRDL/*.irdl.mlir",
+-            "Linalg/td/*.mlir",
+-            "Linalg/transpose-matmul-*.mlir",
+-            "LLVM/*-symbol-def.mlir",
+-            "Transform/*-symbol-decl-and-schedule.mlir",
+-            "Transform/include/**/*.mlir",
+-            "Vector/td/unroll-elements.mlir",
+-            "Vector/td/xfer-drop-unit-dims.mlir",
+-            "Vector/vector-sink-transform.mlir",
++        # Runs `mlir-irdl-to-cpp`, which the `//mlir:irdl-to-cpp` binary is
++        # not named.
++        exclude = ["IRDL/invalid_names.irdl.mlir"],
++    ),
++    data = [
++        "//llvm:llvm-symbolizer",
++        "//mlir:mlir-opt",
++        "//mlir:mlir-pdll",
++        "//mlir:mlir-reduce",
++        "//mlir:mlir-translate",
++        "//mlir/test:lit_data",
++    ] + glob(
++        [
++            "**/*.bc",
++            "**/*.mlirbc",
++            "**/lit.local.cfg",
+         ],
+-    )
+-]
++        allow_empty = True,
++    ),
++    shard_count = 50,
++)
+diff --git a/mlir/test/IR/BUILD.bazel b/mlir/test/IR/BUILD.bazel
+index 83a17efbb..f7ee45864 100644
+--- a/mlir/test/IR/BUILD.bazel
++++ b/mlir/test/IR/BUILD.bazel
+@@ -1,17 +1,18 @@
+-load("//llvm:lit_test.bzl", "lit_test")
++load("//llvm:lit_test.bzl", "lit_testsuite")
+ 
+ licenses(["notice"])
+ 
+ package(default_visibility = ["//visibility:public"])
+ 
+-[
+-    lit_test(
+-        name = "%s.test" % src,
+-        srcs = [src],
+-        data = [
+-            "//mlir:mlir-opt",
+-            "//mlir/test:lit_data",
+-        ],
+-    )
+-    for src in glob(["**/*.mlir"])
+-]
++lit_testsuite(
++    name = "check-mlir-ir",
++    srcs = glob(["**/*.mlir"]),
++    data = [
++        "//mlir:mlir-opt",
++        "//mlir/test:lit_data",
++    ] + glob(
++        ["**/lit.local.cfg"],
++        allow_empty = True,
++    ),
++    shard_count = 5,
++)
+diff --git a/mlir/test/Pass/BUILD.bazel b/mlir/test/Pass/BUILD.bazel
+index 83a17efbb..4a3e6d398 100644
+--- a/mlir/test/Pass/BUILD.bazel
++++ b/mlir/test/Pass/BUILD.bazel
+@@ -1,17 +1,18 @@
+-load("//llvm:lit_test.bzl", "lit_test")
++load("//llvm:lit_test.bzl", "lit_testsuite")
+ 
+ licenses(["notice"])
+ 
+ package(default_visibility = ["//visibility:public"])
+ 
+-[
+-    lit_test(
+-        name = "%s.test" % src,
+-        srcs = [src],
+-        data = [
+-            "//mlir:mlir-opt",
+-            "//mlir/test:lit_data",
+-        ],
+-    )
+-    for src in glob(["**/*.mlir"])
+-]
++lit_testsuite(
++    name = "check-mlir-pass",
++    srcs = glob(["**/*.mlir"]),
++    data = [
++        "//mlir:mlir-opt",
++        "//mlir/test:lit_data",
++    ] + glob(
++        ["**/lit.local.cfg"],
++        allow_empty = True,
++    ),
++    shard_count = 2,
++)
+diff --git a/mlir/test/Rewrite/BUILD.bazel b/mlir/test/Rewrite/BUILD.bazel
+index 83a17efbb..4da1a3e51 100644
+--- a/mlir/test/Rewrite/BUILD.bazel
++++ b/mlir/test/Rewrite/BUILD.bazel
+@@ -1,17 +1,17 @@
+-load("//llvm:lit_test.bzl", "lit_test")
++load("//llvm:lit_test.bzl", "lit_testsuite")
+ 
+ licenses(["notice"])
+ 
+ package(default_visibility = ["//visibility:public"])
+ 
+-[
+-    lit_test(
+-        name = "%s.test" % src,
+-        srcs = [src],
+-        data = [
+-            "//mlir:mlir-opt",
+-            "//mlir/test:lit_data",
+-        ],
+-    )
+-    for src in glob(["**/*.mlir"])
+-]
++lit_testsuite(
++    name = "check-mlir-rewrite",
++    srcs = glob(["**/*.mlir"]),
++    data = [
++        "//mlir:mlir-opt",
++        "//mlir/test:lit_data",
++    ] + glob(
++        ["**/lit.local.cfg"],
++        allow_empty = True,
++    ),
++)
+diff --git a/mlir/test/Target/BUILD.bazel b/mlir/test/Target/BUILD.bazel
+index b5a8dbd28..b47da6c0b 100644
+--- a/mlir/test/Target/BUILD.bazel
++++ b/mlir/test/Target/BUILD.bazel
+@@ -1,23 +1,29 @@
+-load("//llvm:lit_test.bzl", "lit_test")
++load("//llvm:lit_test.bzl", "lit_testsuite")
+ 
+ licenses(["notice"])
+ 
+ package(default_visibility = ["//visibility:public"])
+ 
+-[
+-    lit_test(
+-        name = "%s.test" % src,
+-        srcs = [src],
+-        data = [
+-            "//llvm:split-file",
+-            "//llvm:yaml2obj",
+-            "//mlir:mlir-opt",
+-            "//mlir:mlir-translate",
+-            "//mlir/test:lit_data",
+-        ] + glob(["Wasm/inputs/*"]),
+-    )
+-    for src in glob([
+-        "**/*.mlir",
++lit_testsuite(
++    name = "check-mlir-target",
++    srcs = glob([
+         "**/*.ll",
+-    ])
+-]
++        "**/*.mlir",
++        "**/*.spvasm",
++        "**/*.yaml",
++    ]),
++    data = [
++        "//llvm:split-file",
++        "//llvm:yaml2obj",
++        "//mlir:mlir-opt",
++        "//mlir:mlir-translate",
++        "//mlir/test:lit_data",
++    ] + glob(
++        [
++            "**/*.wasm",
++            "**/lit.local.cfg",
++        ],
++        allow_empty = True,
++    ),
++    shard_count = 30,
++)
+diff --git a/mlir/test/Transforms/BUILD.bazel b/mlir/test/Transforms/BUILD.bazel
+index 83a17efbb..e56a88cdd 100644
+--- a/mlir/test/Transforms/BUILD.bazel
++++ b/mlir/test/Transforms/BUILD.bazel
+@@ -1,17 +1,18 @@
+-load("//llvm:lit_test.bzl", "lit_test")
++load("//llvm:lit_test.bzl", "lit_testsuite")
+ 
+ licenses(["notice"])
+ 
+ package(default_visibility = ["//visibility:public"])
+ 
+-[
+-    lit_test(
+-        name = "%s.test" % src,
+-        srcs = [src],
+-        data = [
+-            "//mlir:mlir-opt",
+-            "//mlir/test:lit_data",
+-        ],
+-    )
+-    for src in glob(["**/*.mlir"])
+-]
++lit_testsuite(
++    name = "check-mlir-transforms",
++    srcs = glob(["**/*.mlir"]),
++    data = [
++        "//mlir:mlir-opt",
++        "//mlir/test:lit_data",
++    ] + glob(
++        ["**/lit.local.cfg"],
++        allow_empty = True,
++    ),
++    shard_count = 5,
++)
+diff --git a/mlir/test/mlir-linalg-ods-gen/BUILD.bazel b/mlir/test/mlir-linalg-ods-gen/BUILD.bazel
+index 70d6bbcda..b818a08aa 100644
+--- a/mlir/test/mlir-linalg-ods-gen/BUILD.bazel
++++ b/mlir/test/mlir-linalg-ods-gen/BUILD.bazel
+@@ -1,19 +1,19 @@
+-load("//llvm:lit_test.bzl", "lit_test")
++load("//llvm:lit_test.bzl", "lit_testsuite")
+ 
+ licenses(["notice"])
+ 
+ package(default_visibility = ["//visibility:public"])
+ 
+-[
+-    lit_test(
+-        name = "%s.test" % src,
+-        srcs = [src],
+-        data = [
+-            "//mlir:LinalgStructuredOpsTdFiles",
+-            "//mlir:mlir-linalg-ods-yaml-gen",
+-            "//mlir:mlir-tblgen",
+-            "//mlir/test:lit_data",
+-        ],
+-    )
+-    for src in glob(["**/*.yaml"])
+-]
++lit_testsuite(
++    name = "check-mlir-mlir-linalg-ods-gen",
++    srcs = glob(["**/*.yaml"]),
++    data = [
++        "//mlir:LinalgStructuredOpsTdFiles",
++        "//mlir:mlir-linalg-ods-yaml-gen",
++        "//mlir:mlir-tblgen",
++        "//mlir/test:lit_data",
++    ] + glob(
++        ["**/lit.local.cfg"],
++        allow_empty = True,
++    ),
++)
+diff --git a/mlir/test/mlir-lsp-server/BUILD.bazel b/mlir/test/mlir-lsp-server/BUILD.bazel
+index 409e44eba..521fbe2bc 100644
+--- a/mlir/test/mlir-lsp-server/BUILD.bazel
++++ b/mlir/test/mlir-lsp-server/BUILD.bazel
+@@ -1,17 +1,17 @@
+-load("//llvm:lit_test.bzl", "lit_test")
++load("//llvm:lit_test.bzl", "lit_testsuite")
+ 
+ licenses(["notice"])
+ 
+ package(default_visibility = ["//visibility:public"])
+ 
+-[
+-    lit_test(
+-        name = "%s.test" % src,
+-        srcs = [src],
+-        data = [
+-            "//mlir:mlir-lsp-server",
+-            "//mlir/test:lit_data",
+-        ],
+-    )
+-    for src in glob(["**/*.test"])
+-]
++lit_testsuite(
++    name = "check-mlir-mlir-lsp-server",
++    srcs = glob(["**/*.test"]),
++    data = [
++        "//mlir:mlir-lsp-server",
++        "//mlir/test:lit_data",
++    ] + glob(
++        ["**/lit.local.cfg"],
++        allow_empty = True,
++    ),
++)
+diff --git a/mlir/test/mlir-opt/BUILD.bazel b/mlir/test/mlir-opt/BUILD.bazel
+index 83a17efbb..8db4da485 100644
+--- a/mlir/test/mlir-opt/BUILD.bazel
++++ b/mlir/test/mlir-opt/BUILD.bazel
+@@ -1,17 +1,17 @@
+-load("//llvm:lit_test.bzl", "lit_test")
++load("//llvm:lit_test.bzl", "lit_testsuite")
+ 
+ licenses(["notice"])
+ 
+ package(default_visibility = ["//visibility:public"])
+ 
+-[
+-    lit_test(
+-        name = "%s.test" % src,
+-        srcs = [src],
+-        data = [
+-            "//mlir:mlir-opt",
+-            "//mlir/test:lit_data",
+-        ],
+-    )
+-    for src in glob(["**/*.mlir"])
+-]
++lit_testsuite(
++    name = "check-mlir-mlir-opt",
++    srcs = glob(["**/*.mlir"]),
++    data = [
++        "//mlir:mlir-opt",
++        "//mlir/test:lit_data",
++    ] + glob(
++        ["**/lit.local.cfg"],
++        allow_empty = True,
++    ),
++)
+diff --git a/mlir/test/mlir-pdll/BUILD.bazel b/mlir/test/mlir-pdll/BUILD.bazel
+index 6d0580d80..2abf84991 100644
+--- a/mlir/test/mlir-pdll/BUILD.bazel
++++ b/mlir/test/mlir-pdll/BUILD.bazel
+@@ -1,25 +1,25 @@
+-load("//llvm:lit_test.bzl", "lit_test")
++load("//llvm:lit_test.bzl", "lit_testsuite")
+ 
+ licenses(["notice"])
+ 
+ package(default_visibility = ["//visibility:public"])
+ 
+-[
+-    lit_test(
+-        name = "%s.test" % src,
+-        srcs = [src],
+-        data = glob([
+-            "Parser/include/**",
+-            "CodeGen/MLIR/include/**",
+-            "CodeGen/CPP/include/**",
+-        ]) + [
+-            "//mlir:OpBaseTdFiles",
+-            "//mlir:mlir-pdll",
+-            "//mlir/test:lit_data",
++lit_testsuite(
++    name = "check-mlir-mlir-pdll",
++    srcs = glob([
++        "**/*.mlir",
++        "**/*.pdll",
++    ]),
++    data = [
++        "//mlir:OpBaseTdFiles",
++        "//mlir:mlir-opt",
++        "//mlir:mlir-pdll",
++        "//mlir/test:lit_data",
++    ] + glob(
++        [
++            "**/*.td",
++            "**/lit.local.cfg",
+         ],
+-    )
+-    for src in glob(
+-        include = ["**/*.pdll"],
+-        exclude = ["Parser/include/included.pdll"],
+-    )
+-]
++        allow_empty = True,
++    ),
++)
+diff --git a/mlir/test/mlir-tblgen/BUILD.bazel b/mlir/test/mlir-tblgen/BUILD.bazel
+index d5be8cda8..addaa29cf 100644
+--- a/mlir/test/mlir-tblgen/BUILD.bazel
++++ b/mlir/test/mlir-tblgen/BUILD.bazel
+@@ -1,50 +1,51 @@
+-load("//llvm:lit_test.bzl", "lit_test")
++load("//llvm:lit_test.bzl", "lit_testsuite")
+ 
+ licenses(["notice"])
+ 
+ package(default_visibility = ["//visibility:public"])
+ 
+-[
+-    lit_test(
+-        name = "%s.test" % src,
+-        srcs = [src],
+-        data = [
+-            "//llvm:include/llvm/CodeGen/SDNodeProperties.td",
+-            "//llvm:include/llvm/CodeGen/ValueTypes.td",
+-            "//llvm:include/llvm/Frontend/Directive/DirectiveBase.td",
+-            "//llvm:include/llvm/Frontend/OpenMP/OMP.td",
+-            "//llvm:include/llvm/IR/Intrinsics.td",
+-            "//mlir:BuiltinDialectBytecodeTdFiles",
+-            "//mlir:SideEffectInterfacesTdFiles",
+-            "//mlir:include/mlir/Dialect/LLVMIR/LLVMAttrDefs.td",
+-            "//mlir:include/mlir/Dialect/LLVMIR/LLVMDialect.td",
+-            "//mlir:include/mlir/Dialect/LLVMIR/LLVMInterfaces.td",
+-            "//mlir:include/mlir/Dialect/LLVMIR/LLVMOpBase.td",
+-            "//mlir:include/mlir/Dialect/OpenMP/OpenMPAttrDefs.td",
+-            "//mlir:include/mlir/Dialect/OpenMP/OpenMPDialect.td",
+-            "//mlir:include/mlir/Dialect/OpenMP/OpenMPEnums.td",
+-            "//mlir:include/mlir/Dialect/OpenMP/OpenMPOpBase.td",
+-            "//mlir:include/mlir/Dialect/OpenMP/OpenMPOpsInterfaces.td",
+-            "//mlir:include/mlir/Dialect/OpenMP/OpenMPTypeInterfaces.td",
+-            "//mlir:include/mlir/Dialect/Ptr/IR/MemorySpaceInterfaces.td",
+-            "//mlir:include/mlir/IR/BuiltinAttributeInterfaces.td",
+-            "//mlir:include/mlir/IR/BuiltinAttributes.td",
+-            "//mlir:include/mlir/IR/BuiltinDialect.td",
+-            "//mlir:include/mlir/IR/BuiltinDialectBytecode.td",
+-            "//mlir:include/mlir/IR/BytecodeBase.td",
+-            "//mlir:include/mlir/IR/OpBase.td",
+-            "//mlir:include/mlir/Interfaces/CallInterfaces.td",
+-            "//mlir:include/mlir/Interfaces/DataLayoutInterfaces.td",
+-            "//mlir:include/mlir/Interfaces/InferTypeOpInterface.td",
+-            "//mlir:include/mlir/Interfaces/SideEffectInterfaces.td",
+-            "//mlir:include/mlir/Pass/PassBase.td",
+-            "//mlir:mlir-opt",
+-            "//mlir:mlir-tblgen",
+-            "//mlir/test:lit_data",
+-        ],
+-    )
+-    for src in glob([
++lit_testsuite(
++    name = "check-mlir-mlir-tblgen",
++    srcs = glob([
+         "**/*.mlir",
+         "**/*.td",
+-    ])
+-]
++    ]),
++    data = [
++        "//llvm:include/llvm/CodeGen/SDNodeProperties.td",
++        "//llvm:include/llvm/CodeGen/ValueTypes.td",
++        "//llvm:include/llvm/Frontend/Directive/DirectiveBase.td",
++        "//llvm:include/llvm/Frontend/OpenMP/OMP.td",
++        "//llvm:include/llvm/IR/Intrinsics.td",
++        "//mlir:BuiltinDialectBytecodeTdFiles",
++        "//mlir:SideEffectInterfacesTdFiles",
++        "//mlir:include/mlir/Dialect/LLVMIR/LLVMAttrDefs.td",
++        "//mlir:include/mlir/Dialect/LLVMIR/LLVMDialect.td",
++        "//mlir:include/mlir/Dialect/LLVMIR/LLVMInterfaces.td",
++        "//mlir:include/mlir/Dialect/LLVMIR/LLVMOpBase.td",
++        "//mlir:include/mlir/Dialect/OpenMP/OpenMPAttrDefs.td",
++        "//mlir:include/mlir/Dialect/OpenMP/OpenMPDialect.td",
++        "//mlir:include/mlir/Dialect/OpenMP/OpenMPEnums.td",
++        "//mlir:include/mlir/Dialect/OpenMP/OpenMPOpBase.td",
++        "//mlir:include/mlir/Dialect/OpenMP/OpenMPOpsInterfaces.td",
++        "//mlir:include/mlir/Dialect/OpenMP/OpenMPTypeInterfaces.td",
++        "//mlir:include/mlir/Dialect/Ptr/IR/MemorySpaceInterfaces.td",
++        "//mlir:include/mlir/IR/BuiltinAttributeInterfaces.td",
++        "//mlir:include/mlir/IR/BuiltinAttributes.td",
++        "//mlir:include/mlir/IR/BuiltinDialect.td",
++        "//mlir:include/mlir/IR/BuiltinDialectBytecode.td",
++        "//mlir:include/mlir/IR/BytecodeBase.td",
++        "//mlir:include/mlir/IR/OpBase.td",
++        "//mlir:include/mlir/Interfaces/CallInterfaces.td",
++        "//mlir:include/mlir/Interfaces/DataLayoutInterfaces.td",
++        "//mlir:include/mlir/Interfaces/InferTypeOpInterface.td",
++        "//mlir:include/mlir/Interfaces/SideEffectInterfaces.td",
++        "//mlir:include/mlir/Pass/PassBase.td",
++        "//mlir:mlir-opt",
++        "//mlir:mlir-tblgen",
++        "//mlir/test:lit_data",
++    ] + glob(
++        ["**/lit.local.cfg"],
++        allow_empty = True,
++    ),
++    shard_count = 4,
++)

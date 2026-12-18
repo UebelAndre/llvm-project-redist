@@ -1,0 +1,16 @@
+# Upstream-Commit: https://github.com/llvm/llvm-project/commit/6adddb227e7a109eda53f6783e16871c6d714ad9
+diff --git a/clang/BUILD.bazel b/clang/BUILD.bazel
+index 427e64cb7..0c1d53bb0 100644
+--- a/clang/BUILD.bazel
++++ b/clang/BUILD.bazel
+@@ -1956,6 +1956,10 @@ cc_library(
+         "include",
+         "lib/DirectoryWatcher",
+     ],
++    linkopts = select({
++        "@platforms//os:macos": ["-Wl,-framework,CoreServices"],
++        "//conditions:default": [],
++    }),
+     deps = [
+         "//llvm:Support",
+     ],

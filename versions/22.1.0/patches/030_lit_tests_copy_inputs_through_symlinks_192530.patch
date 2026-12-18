@@ -1,0 +1,40 @@
+# Upstream-Commit: https://github.com/llvm/llvm-project/commit/bf10fc870e0db55a81db1d0da768011370113101
+diff --git a/llvm/utils/lit/tests/filter-failed-delete.py b/llvm/utils/lit/tests/filter-failed-delete.py
+index 68bb84042..9f7811e0a 100644
+--- a/llvm/utils/lit/tests/filter-failed-delete.py
++++ b/llvm/utils/lit/tests/filter-failed-delete.py
+@@ -2,7 +2,7 @@
+ # before running with --filter-failed.
+ 
+ # RUN: rm -rf %t
+-# RUN: cp -r %{inputs}%{fs-sep}filter-failed %t
++# RUN: cp -rL %{inputs}%{fs-sep}filter-failed %t
+ #
+ # RUN: not %{lit} %t | FileCheck %s --check-prefix=CHECK-FIRST
+ #
+diff --git a/llvm/utils/lit/tests/filter-failed-rerun.py b/llvm/utils/lit/tests/filter-failed-rerun.py
+index 7db12c26a..3ac2ee9ba 100644
+--- a/llvm/utils/lit/tests/filter-failed-rerun.py
++++ b/llvm/utils/lit/tests/filter-failed-rerun.py
+@@ -2,7 +2,7 @@
+ # since the last time --filter-failed was run.
+ 
+ # RUN: rm -rf %t
+-# RUN: cp -r %{inputs}%{fs-sep}filter-failed %t
++# RUN: cp -rL %{inputs}%{fs-sep}filter-failed %t
+ #
+ # RUN: not %{lit} %t | FileCheck %s --check-prefix=CHECK-FIRST
+ #
+diff --git a/llvm/utils/lit/tests/filter-failed.py b/llvm/utils/lit/tests/filter-failed.py
+index 3c1c6fe01..261418dcc 100644
+--- a/llvm/utils/lit/tests/filter-failed.py
++++ b/llvm/utils/lit/tests/filter-failed.py
+@@ -1,7 +1,7 @@
+ # Checks that --filter-failed only runs tests that previously failed.
+ 
+ # RUN: rm -rf %t
+-# RUN: cp -r %{inputs}%{fs-sep}filter-failed %t
++# RUN: cp -rL %{inputs}%{fs-sep}filter-failed %t
+ #
+ # RUN: not %{lit} %t
+ #
